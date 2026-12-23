@@ -5,6 +5,7 @@ Description: Shows upcoming arrivals at up to 2 different stations in Sound Tran
 Author: Jon Janzen
 """
 
+load("animation.star", "animation")
 load("encoding/json.star", "json")
 load("http.star", "http")
 load("render.star", "render")
@@ -19,6 +20,28 @@ NONE_STR = "__NONE__"
 STATION1_DEFAULT = "40_99603"  # Capitol Hill N
 STATION2_DEFAULT = "40_99610"  # Capitol Hill S
 SHOULD_SCROLL_DEFAULT = True
+
+# The route's letter or number in its coloured circle.
+BADGE_DIAMETER = 12
+BADGE_FONT = "tb-8"
+BADGE_GLYPH_HEIGHT = 6
+BADGE_GLYPH_LEAD = {"0": 1, "1": 1}  # glyphs with an empty column on their left
+
+# The headsign and the arrival times share the space right of the badge.
+TEXT_WIDTH = 49
+HEADSIGN_FONT = "CG-pixel-4x5-mono"
+TIMES_FONT = "tom-thumb"  # CG-pixel-3x5-mono is as small, but its 8 is hard to read
+TIMES_COLOR = "#B84"
+MAX_TIMES = 6  # upcoming arrivals listed per direction
+
+# Text too long for that space waits, scrolls until its end is in view, waits
+# again and starts over.
+SCROLL_FRAME_MS = 50
+SCROLL_HOLD_FRAMES = 30  # 1.5s at each end
+
+# With scrolling off, headsigns are cut to what fits and frames stay up longer.
+STATIC_HEADSIGN_CHARS = 9
+STATIC_FRAME_MS = 5 * 1000
 
 # Cache next arrival information for a minute:
 CACHE_TIMETABLE_SECONDS = 60
@@ -141,7 +164,7 @@ def get_stop_data(stop_id, config):
 
                 next_stop_times.append(str(arrival_time_from_now))
 
-                if len(next_stop_times) >= 4:
+                if len(next_stop_times) >= MAX_TIMES:
                     break
 
             result_data.append(
@@ -151,68 +174,115 @@ def get_stop_data(stop_id, config):
                         name = route["shortName"][0],
                     ),
                     headsign = direction_schedule["tripHeadsign"],
-                    times = ",".join(next_stop_times),
+                    times = next_stop_times,
                 ),
             )
 
     return result_data
 
-def show_stops(stop_id1, stop_id2, scroll_names, widgetMode, config):
+def route_badge(name, color):
+    # A circle centres its child's box, not what is drawn in it, and a tb-8
+    # glyph sits off-centre in its box: one empty row above it, one below the
+    # baseline, an empty column to its right and, for a few glyphs, another to
+    # its left. So the glyph is placed by its drawn size instead. Glyphs are
+    # 6px tall and an even number of pixels wide more often than not, which is
+    # why the circle is 12px and not 13.
+    text = render.Text(name, font = BADGE_FONT)
+    lead = BADGE_GLYPH_LEAD.get(name, 0)
+    drawn_width = text.size()[0] - 1 - lead
+    return render.Stack(children = [
+        render.Circle(color = color, diameter = BADGE_DIAMETER),
+        render.Padding(
+            pad = ((BADGE_DIAMETER - drawn_width) // 2 - lead, (BADGE_DIAMETER - BADGE_GLYPH_HEIGHT) // 2 - 1, 0, 0),
+            child = text,
+        ),
+    ])
+
+def drawn_width(text):
+    # Every glyph ends in an empty column, which the last one does not need.
+    return max(text.size()[0] - 1, 0)
+
+def fit_times(times, width):
+    # As many whole times as fit, so that none is cut off part-way.
+    fitted = ""
+    for t in times:
+        longer = fitted + "," + t if fitted else t
+        if drawn_width(render.Text(longer, font = TIMES_FONT)) > width:
+            break
+        fitted = longer
+    return fitted
+
+def scroller(text, cycle):
+    # Holds the text still, scrolls it left just far enough to bring its end
+    # into view, then holds again until the cycle is over. Text that fits does
+    # not move, but still lasts the whole cycle: a Sequence shows each child
+    # for its own frame count, and the rows have to change together.
+    overflow = max(drawn_width(text) - TEXT_WIDTH, 0)
+    still = [animation.Translate(0, 0)]
+    scrolled = [animation.Translate(-overflow, 0)]
+    return animation.Transformation(
+        child = text,
+        width = TEXT_WIDTH,
+        height = text.size()[1],
+        duration = cycle,
+        keyframes = [
+            animation.Keyframe(percentage = 0.0, transforms = still),
+            animation.Keyframe(percentage = SCROLL_HOLD_FRAMES / cycle, transforms = still),
+            animation.Keyframe(percentage = (SCROLL_HOLD_FRAMES + overflow) / cycle, transforms = scrolled),
+            animation.Keyframe(percentage = 1.0, transforms = scrolled),
+        ],
+    )
+
+def show_stops(stop_id1, stop_id2, scroll, config):
     stop1_data = get_stop_data(stop_id1, config) if stop_id1 != None else []
     stop2_data = get_stop_data(stop_id2, config) if stop_id2 != None else []
 
-    max_length = 0
-    route_count = 0
+    # Each route at a station is a (headsign, times) pair of text widgets.
+    stations = []
+    widest = 0
+    for stop_data in [stop1_data, stop2_data]:
+        texts = []
+        for stop in stop_data:
+            if scroll:
+                headsign = stop.headsign
+                times = ",".join(stop.times)
+            else:
+                headsign = stop.headsign[:STATIC_HEADSIGN_CHARS]
+                times = fit_times(stop.times, TEXT_WIDTH)
+            pair = (
+                render.Text(headsign, font = HEADSIGN_FONT),
+                render.Text(times, font = TIMES_FONT, color = TIMES_COLOR),
+            )
+            widest = max(widest, drawn_width(pair[0]), drawn_width(pair[1]))
+            texts.append(pair)
+        stations.append(texts)
 
-    if scroll_names:
-        for stop in stop1_data + stop2_data:
-            stop_len = len(stop.headsign)
-            if stop_len > max_length:
-                max_length = stop_len
-    else:
-        max_length = 9
-
-    for stop in [stop1_data, stop2_data]:
-        if len(stop) > route_count:
-            route_count = len(stop)
+    # One cycle for every row, long enough for the longest text to finish.
+    cycle = 2 * SCROLL_HOLD_FRAMES + max(widest - TEXT_WIDTH, 0)
+    route_count = max(len(stop1_data), len(stop2_data))
 
     sequence_children = []
-
-    for stop_data in [stop1_data, stop2_data]:
+    for stop_data, texts in zip([stop1_data, stop2_data], stations):
         stop_row = []
-        for stop in stop_data:
-            stop_headsign = stop.headsign
-            for _ in range(max_length - len(stop.headsign)):
-                stop_headsign += " "
-
-            for _ in range(len(stop.headsign) - max_length):
-                stop_headsign = stop_headsign.removesuffix(stop_headsign[-1])
-
-            if not widgetMode:
-                headsign = render.Marquee(width = 64 - 16, child = render.Text(stop_headsign, font = "CG-pixel-4x5-mono"))
-            else:
-                headsign = render.Text(stop_headsign, font = "CG-pixel-4x5-mono")
-
+        for stop, pair in zip(stop_data, texts):
+            headsign, times = pair
+            if scroll:
+                headsign, times = scroller(headsign, cycle), scroller(times, cycle)
             stop_row.append(render.Row(
-                expanded = True,
-                main_align = "space_evenly",
                 children = [
                     render.Padding(
-                        child = render.Circle(
-                            color = stop.route.color,
-                            diameter = 13,
-                            child = render.Text(stop.route.name),
-                        ),
-                        pad = (1, 1, 0, 0),
+                        child = route_badge(stop.route.name, stop.route.color),
+                        pad = (1, 1, 1, 2),
                     ),
                     render.Padding(
                         child = render.Column(
                             children = [
                                 headsign,
-                                render.Text(stop.times, color = "#B84"),
+                                render.Box(width = 1, height = 2),
+                                times,
                             ],
                         ),
-                        pad = (1, 2, 0, 0),
+                        pad = (0, 2, 0, 0),
                     ),
                 ],
             ))
@@ -232,11 +302,14 @@ def main(config):
     scroll_names = config.bool("scroll_names", SHOULD_SCROLL_DEFAULT)
     station1 = station_id(config, "station1", STATION1_DEFAULT)
     station2 = station_id(config, "station2", STATION2_DEFAULT)
-    widgetMode = config.bool("$widget")
+
+    # Scrolling needs many frames at a short delay. Without it, and in widget
+    # mode, each route at a station is one still frame shown for a while.
+    scroll = scroll_names and not config.bool("$widget")
 
     return render.Root(
-        child = show_stops(station1, station2, scroll_names, widgetMode, config),
-        delay = 0 if scroll_names else 5 * 1000,
+        child = show_stops(station1, station2, scroll, config),
+        delay = SCROLL_FRAME_MS if scroll else STATIC_FRAME_MS,
     )
 
 def get_schema():
