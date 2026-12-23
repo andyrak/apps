@@ -8,6 +8,7 @@ Author: maxa010
 load("cache.star", "cache")
 load("encoding/json.star", "json")
 load("http.star", "http")
+load("math.star", "math")
 load("render.star", "canvas", "render")
 load("schema.star", "schema")
 
@@ -19,6 +20,30 @@ def is_square():
     """
     w, h = canvas.size()
     return h == w
+
+OBA_HOST = "https://api.pugetsound.onebusaway.org"
+
+# GTFS route_type values that mean rail rather than bus. OneBusAway codes Link
+# light rail and the Seattle streetcars both as 0, so the route name is what
+# separates a train from a streetcar further down.
+RAIL_ROUTE_TYPES = [0, 1, 2, 5, 6, 7, 12]
+
+# OneBusAway truncates a location search once it exceeds roughly 230 stops, and
+# it drops the highest-numbered agencies first -- which is exactly where Sound
+# Transit (agency 40) sits, so light rail is always first against the wall.
+# 1200m stays under that ceiling even in downtown Seattle.
+STOP_SEARCH_RADIUS_M = 1200
+
+# Used only when the first search finds no trains at all. Stations sit far
+# apart, so a truncated wide search still beats a stop list with no rail in it.
+STOP_SEARCH_FALLBACK_RADIUS_M = 3000
+
+# Rail stops are always kept; buses are capped so they cannot bury them.
+MAX_BUS_STOPS = 60
+
+TIER_TRAIN = 0
+TIER_RAIL = 1
+TIER_BUS = 2
 
 def main(config):
     api_key = config.get("onebusaway_api_key")
@@ -455,8 +480,8 @@ def get_schema():
             schema.LocationBased(
                 id = "stop",
                 name = "Stop",
-                desc = "A list of stops based on a location.",
-                icon = "bus",
+                desc = "Nearby stops and stations. Light rail and Sounder come first, then streetcar and monorail, then buses.",
+                icon = "train",
                 handler = get_stops,
             ),
             schema.Dropdown(
@@ -477,19 +502,103 @@ def get_schema():
         ],
     )
 
-def get_stops(location, config):
-    loc = json.decode(location)
-    api_key = config.get("onebusaway_api_key")
-
-    stop_search = "http://api.pugetsound.onebusaway.org/api/where/stops-for-location.json?key=" + api_key + "&lat=" + str(loc["lat"]) + "&lon=" + str(loc["lng"])
+def search_stops(api_key, loc, radius):
+    """Returns the response data block, or None if OneBusAway refused."""
+    stop_search = (OBA_HOST + "/api/where/stops-for-location.json" +
+                   "?key=" + api_key +
+                   "&lat=" + str(loc["lat"]) +
+                   "&lon=" + str(loc["lng"]) +
+                   "&radius=" + str(radius) +
+                   "&maxCount=250")
     res = http.get(stop_search)
     if res.status_code != 200:
-        fail("OBA request failed with status %d", res.status_code)
-    data = res.json()["data"]["list"]
+        print("OBA stop search failed with status %d" % res.status_code)
+        return None
+    return res.json()["data"]
 
-    stops = [
-        schema.Option(display = "%s - %s" % (stop["name"], stop["direction"]), value = stop["id"])
-        for stop in data
-    ]
+def rank_stops(data, loc):
+    """Turns a stops-for-location response into (tier, distance, label, id)
+    tuples, sorted so trains come first and buses last."""
+    route_type = {}
+    route_name = {}
+    for route in data.get("references", {}).get("routes", []):
+        route_type[route["id"]] = route.get("type", 3)
+        route_name[route["id"]] = route.get("shortName") or route.get("longName") or ""
+
+    # A degree of longitude shrinks toward the poles. Scaling it keeps the
+    # comparison of squared offsets a fair stand-in for real distance.
+    lon_scale = math.cos(math.radians(loc["lat"]))
+
+    entries = []
+    for stop in data["list"]:
+        lines = []
+        for route_id in stop.get("routeIds", []):
+            if route_type.get(route_id, 3) in RAIL_ROUTE_TYPES:
+                name = route_name.get(route_id, "")
+                if name and name not in lines:
+                    lines.append(name)
+
+        tier = TIER_BUS
+        if lines:
+            tier = TIER_RAIL
+            for name in lines:
+                if name.endswith("Line"):
+                    tier = TIER_TRAIN
+                    break
+
+        # OneBusAway names Link platforms bare -- "Westlake", "Symphony" -- which
+        # reads exactly like a bus stop, so the served lines go in the label.
+        label = stop["name"]
+        if stop.get("direction", ""):
+            label += " - " + stop["direction"]
+        if lines:
+            label += " (" + ", ".join(lines) + ")"
+
+        dy = stop["lat"] - loc["lat"]
+        dx = (stop["lon"] - loc["lng"]) * lon_scale
+        entries.append((tier, dy * dy + dx * dx, label, stop["id"]))
+
+    return sorted(entries)
+
+def get_stops(location, config):
+    loc = json.decode(location)
+
+    # The picker has to work before the user has pasted a key of their own.
+    api_key = config.get("onebusaway_api_key") or "TEST"
+
+    data = search_stops(api_key, loc, STOP_SEARCH_RADIUS_M)
+    if data == None:
+        fail("OneBusAway stop search failed. Check your API key.")
+
+    entries = rank_stops(data, loc)
+
+    has_train = False
+    for entry in entries:
+        if entry[0] == TIER_TRAIN:
+            has_train = True
+            break
+
+    # Neighborhoods between stations come up empty at the default radius, so
+    # widen once and merge. Merging rather than replacing matters because the
+    # wider search is the one that risks being truncated.
+    if not has_train:
+        wider = search_stops(api_key, loc, STOP_SEARCH_FALLBACK_RADIUS_M)
+        if wider != None:
+            seen = {}
+            for entry in entries:
+                seen[entry[3]] = True
+            for entry in rank_stops(wider, loc):
+                if not seen.get(entry[3], False):
+                    entries.append(entry)
+            entries = sorted(entries)
+
+    stops = []
+    buses = 0
+    for entry in entries:
+        if entry[0] == TIER_BUS:
+            if buses >= MAX_BUS_STOPS:
+                continue
+            buses += 1
+        stops.append(schema.Option(display = entry[2], value = entry[3]))
 
     return stops
