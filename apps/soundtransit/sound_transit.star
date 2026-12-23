@@ -21,17 +21,27 @@ STATION1_DEFAULT = "40_99603"  # Capitol Hill N
 STATION2_DEFAULT = "40_99610"  # Capitol Hill S
 SHOULD_SCROLL_DEFAULT = True
 
-# The route's letter or number in its coloured circle.
-BADGE_DIAMETER = 12
-BADGE_FONT = "tb-8"
-BADGE_GLYPH_HEIGHT = 6
-BADGE_GLYPH_LEAD = {"0": 1, "1": 1}  # glyphs with an empty column on their left
+# The screen is two 15px station rows around a 2px divider, which is the only
+# split of 32px that leaves both rows the same. Everything in a row keeps a
+# 1px margin: the badge fills the other 13px, and the headsign and times sit
+# level with its top and bottom.
+ROW_MARGIN = 1
+DIVIDER_HEIGHT = 2
+DIVIDER_COLOR = "#444"
+
+# The route's letter or number in its coloured circle. Digits and capitals in
+# 6x10 are drawn 5px by 7px, both odd like the circle, so they centre exactly.
+BADGE_DIAMETER = 13
+BADGE_FONT = "6x10"
+BADGE_GLYPH_WIDTH = 5
+BADGE_GLYPH_HEIGHT = 7
 
 # The headsign and the arrival times share the space right of the badge.
-TEXT_WIDTH = 49
+TEXT_WIDTH = 64 - BADGE_DIAMETER - 3 * ROW_MARGIN  # margins: left, after the badge, right
 HEADSIGN_FONT = "CG-pixel-4x5-mono"
 TIMES_FONT = "tom-thumb"  # CG-pixel-3x5-mono is as small, but its 8 is hard to read
 TIMES_COLOR = "#B84"
+TEXT_GAP = 3  # between the two 5px lines, which makes them as tall as the badge
 MAX_TIMES = 4  # upcoming arrivals per direction; fewer are shown if they do not fit
 
 # A headsign too long for that space waits, scrolls until its end is in view,
@@ -181,20 +191,14 @@ def get_stop_data(stop_id, config):
     return result_data
 
 def route_badge(name, color):
-    # A circle centres its child's box, not what is drawn in it, and a tb-8
-    # glyph sits off-centre in its box: one empty row above it, one below the
-    # baseline, an empty column to its right and, for a few glyphs, another to
-    # its left. So the glyph is placed by its drawn size instead. Glyphs are
-    # 6px tall and an even number of pixels wide more often than not, which is
-    # why the circle is 12px and not 13.
-    text = render.Text(name, font = BADGE_FONT)
-    lead = BADGE_GLYPH_LEAD.get(name, 0)
-    drawn_width = text.size()[0] - 1 - lead
+    # A circle centres its child's box, not what is drawn in it, and a glyph
+    # does not fill its box: there is an empty row above it and an empty
+    # column to its right. So the glyph is placed by its drawn size instead.
     return render.Stack(children = [
         render.Circle(color = color, diameter = BADGE_DIAMETER),
         render.Padding(
-            pad = ((BADGE_DIAMETER - drawn_width) // 2 - lead, (BADGE_DIAMETER - BADGE_GLYPH_HEIGHT) // 2 - 1, 0, 0),
-            child = text,
+            pad = ((BADGE_DIAMETER - BADGE_GLYPH_WIDTH) // 2, (BADGE_DIAMETER - BADGE_GLYPH_HEIGHT) // 2 - 1, 0, 0),
+            child = render.Text(name, font = BADGE_FONT),
         ),
     ])
 
@@ -267,17 +271,17 @@ def show_stops(stop_id1, stop_id2, scroll, config):
                 children = [
                     render.Padding(
                         child = route_badge(stop.route.name, stop.route.color),
-                        pad = (1, 1, 1, 2),
+                        pad = ROW_MARGIN,
                     ),
                     render.Padding(
                         child = render.Column(
                             children = [
                                 headsign,
-                                render.Box(width = 1, height = 2),
+                                render.Box(width = 1, height = TEXT_GAP),
                                 times,
                             ],
                         ),
-                        pad = (0, 2, 0, 0),
+                        pad = (0, ROW_MARGIN, 0, 0),
                     ),
                 ],
             ))
@@ -289,7 +293,7 @@ def show_stops(stop_id1, stop_id2, scroll, config):
 
     return render.Column(children = [
         sequence_children[0],
-        render.Box(color = "#444", height = 1),
+        render.Box(color = DIVIDER_COLOR, height = DIVIDER_HEIGHT),
         sequence_children[1],
     ])
 
