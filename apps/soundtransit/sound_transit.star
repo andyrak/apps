@@ -36,22 +36,34 @@ BADGE_FONT = "6x10"
 BADGE_GLYPH_WIDTH = 5
 BADGE_GLYPH_HEIGHT = 7
 
-# The headsign and the arrival times share the space right of the badge.
+# The name line and the arrival times share the space right of the badge.
 TEXT_WIDTH = 64 - BADGE_DIAMETER - 3 * ROW_MARGIN  # margins: left, after the badge, right
-HEADSIGN_FONT = "CG-pixel-4x5-mono"
+LINE_HEIGHT = 5
+TEXT_GAP = 3  # between the two lines, which makes them as tall as the badge
 TIMES_FONT = "tom-thumb"  # CG-pixel-3x5-mono is as small, but its 8 is hard to read
 TIMES_COLOR = "#B84"
-TEXT_GAP = 3  # between the two 5px lines, which makes them as tall as the badge
 MAX_TIMES = 4  # upcoming arrivals per direction; fewer are shown if they do not fit
 
-# A headsign too long for that space waits, scrolls until its end is in view,
-# waits again and starts over. The times never scroll.
-SCROLL_FRAME_MS = 50
-SCROLL_HOLD_FRAMES = 30  # 1.5s at each end
+# The name line takes turns between the station and the trains' destination.
+# The station is dimmer and the destination carries a mark, so that a glance
+# at either one says which it is.
+NAME_FONT = "CG-pixel-4x5-mono"
+ORIGIN_COLOR = "#999"
+DESTINATION_MARK = ">"
 
-# With scrolling off, headsigns are cut to what fits and frames stay up longer.
-STATIC_HEADSIGN_CHARS = 9
-STATIC_FRAME_MS = 5 * 1000
+# A name too long for the line waits, scrolls until its end is in view and
+# waits again before the line changes over. The times never scroll.
+SCROLL_FRAME_MS = 50
+ROLL_FRAMES = LINE_HEIGHT + 1
+MAX_FRAMES = 15000 // SCROLL_FRAME_MS  # Pixlet cuts an animation off at 15s
+
+# (frames to wait at each end, pixels scrolled per frame), most relaxed first.
+PACES = [(30, 1), (20, 1), (20, 2), (12, 2), (12, 3), (8, 4)]
+
+# With scrolling off, names are cut to what fits and each is a still frame. A
+# platform with two lines has four of them, which have to fit in Pixlet's 15s.
+STATIC_NAME_CHARS = 9
+STATIC_FRAME_MS = 3500
 
 # Cache next arrival information for a minute:
 CACHE_TIMETABLE_SECONDS = 60
@@ -159,6 +171,11 @@ def get_stop_data(stop_id, config):
 
     routes = {route["id"]: route for route in data["references"]["routes"]}
 
+    station = ""
+    for stop in data["references"].get("stops", []):
+        if stop["id"] == stop_id:
+            station = stop["name"]
+
     result_data = []
 
     for route_schedule in data["entry"]["stopRouteSchedules"]:
@@ -183,6 +200,7 @@ def get_stop_data(stop_id, config):
                         color = "#" + route["color"] if len(route["color"]) > 0 else "#000",
                         name = route["shortName"][0],
                     ),
+                    station = station,
                     headsign = direction_schedule["tripHeadsign"],
                     times = next_stop_times,
                 ),
@@ -216,24 +234,98 @@ def fit_times(times, width):
         fitted = longer
     return fitted
 
-def scroller(text, cycle):
-    # Holds the text still, scrolls it left just far enough to bring its end
-    # into view, then holds again until the cycle is over. Text that fits does
-    # not move, but still lasts the whole cycle: a Sequence shows each child
-    # for its own frame count, and the rows have to change together.
-    overflow = max(drawn_width(text) - TEXT_WIDTH, 0)
-    still = [animation.Translate(0, 0)]
-    scrolled = [animation.Translate(-overflow, 0)]
+def mover(text, points, cycle):
+    # Moves text through (frame, x, y) points inside a window one line high.
+    # Two points on the same frame would leave nothing to interpolate, so the
+    # later one wins.
+    frames = {}
+    for frame, x, y in points:
+        frames[frame] = [animation.Translate(x, y)]
     return animation.Transformation(
         child = text,
         width = TEXT_WIDTH,
-        height = text.size()[1],
+        height = LINE_HEIGHT,
         duration = cycle,
         keyframes = [
-            animation.Keyframe(percentage = 0.0, transforms = still),
-            animation.Keyframe(percentage = SCROLL_HOLD_FRAMES / cycle, transforms = still),
-            animation.Keyframe(percentage = (SCROLL_HOLD_FRAMES + overflow) / cycle, transforms = scrolled),
-            animation.Keyframe(percentage = 1.0, transforms = scrolled),
+            animation.Keyframe(percentage = frame / cycle, transforms = frames[frame])
+            for frame in sorted(frames.keys())
+        ],
+    )
+
+def scroll_frames(over, speed):
+    return (over + speed - 1) // speed
+
+def pick_pace(origin_over, destination_over, rows):
+    # Pixlet stops an animation at MAX_FRAMES, and a platform with two lines
+    # plays the cycle once for each. So the cycle has a budget, and when long
+    # names would overrun it the waits get shorter and the scrolling faster.
+    # Returns the first pace that fits, or failing that the quickest.
+    pace = None
+    for hold, speed in PACES:
+        origin_frames = 2 * hold + scroll_frames(origin_over, speed)
+        destination_frames = 2 * hold + scroll_frames(destination_over, speed)
+        pace = struct(hold = hold, speed = speed, origin_frames = origin_frames, destination_frames = destination_frames)
+        if rows * (origin_frames + destination_frames + 2 * ROLL_FRAMES) <= MAX_FRAMES:
+            break
+    return pace
+
+def name_line(origin, destination, pace):
+    # The line above the times, taking turns between the station and where its
+    # trains are going. Each waits, scrolls sideways if it is too long until
+    # its end is in view, and waits again; then both roll up one line, the old
+    # one out of the top and the new one in from below.
+    #
+    # A text's turn lasts as long as the longest text of its kind on screen
+    # needs, so that every row rolls at the same moment.
+    origin_over = max(drawn_width(origin) - TEXT_WIDTH, 0)
+    destination_over = max(drawn_width(destination) - TEXT_WIDTH, 0)
+    roll = ROLL_FRAMES  # one pixel a frame, and one line plus a gap to cover
+    hold = pace.hold
+
+    origin_out = pace.origin_frames + roll  # destination is in place
+    destination_end = origin_out + pace.destination_frames
+    cycle = destination_end + roll
+
+    return render.Stack(children = [
+        mover(origin, [
+            (0, 0, 0),
+            (hold, 0, 0),
+            (hold + scroll_frames(origin_over, pace.speed), -origin_over, 0),
+            (pace.origin_frames, -origin_over, 0),
+            (origin_out, -origin_over, -roll),
+            # Out of sight, so this jump back to the start is never seen.
+            (origin_out + 1, 0, roll),
+            (destination_end, 0, roll),
+            (cycle, 0, 0),
+        ], cycle),
+        mover(destination, [
+            (0, 0, roll),
+            (pace.origin_frames, 0, roll),
+            (origin_out, 0, 0),
+            (origin_out + hold, 0, 0),
+            (origin_out + hold + scroll_frames(destination_over, pace.speed), -destination_over, 0),
+            (destination_end, -destination_over, 0),
+            (cycle, -destination_over, -roll),
+        ], cycle),
+    ])
+
+def station_row(stop, name, times):
+    return render.Row(
+        children = [
+            render.Padding(
+                child = route_badge(stop.route.name, stop.route.color),
+                pad = ROW_MARGIN,
+            ),
+            render.Padding(
+                child = render.Column(
+                    children = [
+                        name,
+                        render.Box(width = 1, height = TEXT_GAP),
+                        times,
+                    ],
+                ),
+                pad = (0, ROW_MARGIN, 0, 0),
+            ),
         ],
     )
 
@@ -241,60 +333,55 @@ def show_stops(stop_id1, stop_id2, scroll, config):
     stop1_data = get_stop_data(stop_id1, config) if stop_id1 != None else []
     stop2_data = get_stop_data(stop_id2, config) if stop_id2 != None else []
 
-    # Each route at a station is a (headsign, times) pair of text widgets.
+    # Each route at a station is an (origin, destination, times) set of texts.
     stations = []
-    widest = 0
+    widest_origin = 0
+    widest_destination = 0
     for stop_data in [stop1_data, stop2_data]:
         texts = []
         for stop in stop_data:
-            headsign = stop.headsign if scroll else stop.headsign[:STATIC_HEADSIGN_CHARS]
-            pair = (
-                render.Text(headsign, font = HEADSIGN_FONT),
-                render.Text(fit_times(stop.times, TEXT_WIDTH), font = TIMES_FONT, color = TIMES_COLOR),
-            )
-            widest = max(widest, drawn_width(pair[0]))
-            texts.append(pair)
+            origin = stop.station
+            destination = DESTINATION_MARK + stop.headsign
+            if not scroll:
+                origin = origin[:STATIC_NAME_CHARS]
+                destination = destination[:STATIC_NAME_CHARS]
+            origin = render.Text(origin, font = NAME_FONT, color = ORIGIN_COLOR)
+            destination = render.Text(destination, font = NAME_FONT)
+            times = render.Text(fit_times(stop.times, TEXT_WIDTH), font = TIMES_FONT, color = TIMES_COLOR)
+            widest_origin = max(widest_origin, drawn_width(origin))
+            widest_destination = max(widest_destination, drawn_width(destination))
+            texts.append((origin, destination, times))
         stations.append(texts)
 
-    # One cycle for every row, long enough for the longest headsign to finish.
-    cycle = 2 * SCROLL_HOLD_FRAMES + max(widest - TEXT_WIDTH, 0)
-    route_count = max(len(stop1_data), len(stop2_data))
+    pace = pick_pace(
+        max(widest_origin - TEXT_WIDTH, 0),
+        max(widest_destination - TEXT_WIDTH, 0),
+        max(len(stop1_data), len(stop2_data)),
+    )
 
-    sequence_children = []
+    sequences = []
     for stop_data, texts in zip([stop1_data, stop2_data], stations):
-        stop_row = []
-        for stop, pair in zip(stop_data, texts):
-            headsign, times = pair
+        rows = []
+        for stop, (origin, destination, times) in zip(stop_data, texts):
             if scroll:
-                headsign = scroller(headsign, cycle)
-            stop_row.append(render.Row(
-                children = [
-                    render.Padding(
-                        child = route_badge(stop.route.name, stop.route.color),
-                        pad = ROW_MARGIN,
-                    ),
-                    render.Padding(
-                        child = render.Column(
-                            children = [
-                                headsign,
-                                render.Box(width = 1, height = TEXT_GAP),
-                                times,
-                            ],
-                        ),
-                        pad = (0, ROW_MARGIN, 0, 0),
-                    ),
-                ],
-            ))
+                rows.append(station_row(stop, name_line(origin, destination, pace), times))
+            else:
+                # Nothing moves, so the two take turns as still frames.
+                rows.append(station_row(stop, origin, times))
+                rows.append(station_row(stop, destination, times))
+        sequences.append(rows)
 
-        if len(stop_row) < route_count and len(stop_row) >= 1:
-            stop_row.append(stop_row[-1])
-
-        sequence_children.append(render.Sequence(children = stop_row))
+    # A station with fewer routes repeats its own until the other is done.
+    longest = max([len(rows) for rows in sequences])
+    for rows in sequences:
+        for i in range(longest - len(rows)):
+            if len(rows) > 0:
+                rows.append(rows[i])
 
     return render.Column(children = [
-        sequence_children[0],
+        render.Sequence(children = sequences[0]),
         render.Box(color = DIVIDER_COLOR, height = DIVIDER_HEIGHT),
-        sequence_children[1],
+        render.Sequence(children = sequences[1]),
     ])
 
 def main(config):
