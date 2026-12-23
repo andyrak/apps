@@ -39,15 +39,15 @@ DEFAULT_LOCATION = '{"timezone": "America/New_York"}'
 ISO_FMT = "2006-01-02T15:04:05Z07:00"
 LIVE_WINDOW = "5h"  # a started game is only treated as live for this long
 
-# After a game goes final it alternates with the next game until this long
-# after its scheduled start. 18h holds a 7 PM game's final until about 1 PM
-# the next day; a game that starts sooner takes over once it is live.
+# After a game goes final it stays in the rotation, ahead of the next game
+# day's games, until this long after its scheduled start. 18h holds a 7 PM
+# game's final until about 1 PM the next day; once a game is live only that
+# day's games are shown.
 FINAL_HOLD = "18h"
 
-# Each frame of the final/next pair is shown this long. Tronbyt cuts an app
-# off at its display time (8s by default on this device) unless "show full
-# animation" is on, so two 4s frames fit the slot; a longer slot just loops.
-PAIR_FRAME_MS = 4000
+# Each game is one frame, shown this long. The root asks for the full
+# animation, so a busy day is not cut off at the device's display time.
+FRAME_MS = 4000
 
 # HockeyTech publishes no status enum, so match on GameStatusString's text
 # rather than on numeric codes. "Unofficial Final" contains "final" and so
@@ -116,28 +116,22 @@ def main(config):
     if team != "all":
         games = [g for g in games if g["HomeID"] == team or g["VisitorID"] == team]
 
-    live, upcoming, past = pick_games(games, now)
-
     style = config.get("displayType", "colors")
     record_type = config.get("recordType", "four")
 
-    if live != None:
-        return render.Root(child = scoreboard(live, "live", now, tz, style, record_type))
-
-    fresh_final = past != None and now - parse_start(past) < time.parse_duration(FINAL_HOLD)
-    if fresh_final and upcoming != None:
-        return render.Root(
-            delay = PAIR_FRAME_MS,
-            child = render.Animation(children = [
-                scoreboard(past, "final", now, tz, style, record_type),
-                scoreboard(upcoming, "next", now, tz, style, record_type),
-            ]),
-        )
-    if upcoming != None and not fresh_final:
-        return render.Root(child = scoreboard(upcoming, "next", now, tz, style, record_type))
-    if past != None:
-        return render.Root(child = scoreboard(past, "final", now, tz, style, record_type))
-    return message("No games")
+    frames = [
+        scoreboard(game, kind, now, tz, style, record_type)
+        for kind, game in pick_games(games, now, tz)
+    ]
+    if len(frames) == 0:
+        return message("No games")
+    if len(frames) == 1:
+        return render.Root(child = frames[0])
+    return render.Root(
+        delay = FRAME_MS,
+        show_full_animation = True,
+        child = render.Animation(children = frames),
+    )
 
 def fetch_games():
     resp = http.get(SCOREBAR_URL, ttl_seconds = 60)
@@ -178,33 +172,57 @@ def is_live(game, start, now, window):
         return False
     return period_number(game) > 0
 
-def pick_games(games, now):
-    # Returns (live, upcoming, past): the earliest-started live game, the
-    # soonest upcoming game, and the most recent final. A game that matches
-    # none of those - disrupted, or started long ago and never finalised - is
-    # left out rather than shown as something it is not.
+def local_day(start, tz):
+    return start.in_location(tz).format("2006-01-02")
+
+def pick_games(games, now, tz):
+    # Returns the (kind, game) pairs to show, in order, one frame each. Every
+    # game of a day is kept, not only the first: with all teams selected a
+    # day usually has several.
+    #   games in progress   those, with the same day's finals and later games
+    #   a fresh final       the fresh finals, then the next game day's games
+    #   otherwise           the next game day's games, or failing that the
+    #                       most recent game day's finals
+    # A game that fits none of those - disrupted, or started long ago and
+    # never finalised - is left out rather than shown as something it is not.
     window = time.parse_duration(LIVE_WINDOW)
-    live = None
-    upcoming = None
-    past = None
+    hold = time.parse_duration(FINAL_HOLD)
+    live = []
+    upcoming = []
+    finals = []
     for g in games:
         if is_disrupted(g):
             continue
         start = parse_start(g)
+        entry = (start.unix, local_day(start, tz), g)
         if is_final(g):
-            if past == None or start > past[0]:
-                past = (start, g)
+            finals.append(entry)
         elif is_live(g, start, now, window):
-            if live == None or start < live[0]:
-                live = (start, g)
+            live.append(entry)
         elif start > now:
-            if upcoming == None or start < upcoming[0]:
-                upcoming = (start, g)
-    return (
-        live[1] if live != None else None,
-        upcoming[1] if upcoming != None else None,
-        past[1] if past != None else None,
-    )
+            upcoming.append(entry)
+
+    # The feed is not reliably in start order, and sorted() is stable, so
+    # games that start together keep the feed's order.
+    live = sorted(live, key = lambda e: e[0])
+    upcoming = sorted(upcoming, key = lambda e: e[0])
+    finals = sorted(finals, key = lambda e: e[0])
+
+    if len(live) > 0:
+        day = live[0][1]
+        return (
+            [("final", e[2]) for e in finals if e[1] == day] +
+            [("live", e[2]) for e in live] +
+            [("next", e[2]) for e in upcoming if e[1] == day]
+        )
+
+    next_day = [("next", e[2]) for e in upcoming if e[1] == upcoming[0][1]]
+    fresh = [("final", e[2]) for e in finals if now.unix - e[0] < hold.seconds]
+    if len(fresh) > 0 or len(next_day) > 0:
+        return fresh + next_day
+
+    # Comprehensions over an empty list never reach the [0] or [-1] in them.
+    return [("final", e[2]) for e in finals if e[1] == finals[-1][1]]
 
 # ---------------------------------------------------------------------------
 # Labels, worded the way the NHL Scores app words them: "6:49 2nd", "End 2nd",
