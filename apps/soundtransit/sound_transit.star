@@ -23,6 +23,10 @@ SHOULD_SCROLL_DEFAULT = True
 # Cache next arrival information for a minute:
 CACHE_TIMETABLE_SECONDS = 60
 
+OBA_URL = "https://api.pugetsound.onebusaway.org/api/where/"
+SOUND_TRANSIT_AGENCY = "40"
+LIGHT_RAIL_TYPE = 0  # GTFS route_type; Sounder is 2 and ST Express is 3
+
 # Cache route information (which stops exist, etc) for one day:
 CACHE_ROUTE_SECONDS = 60 * 60 * 24
 
@@ -31,34 +35,81 @@ def none_str_to_none_val(maybe_none_str):
         return None
     return maybe_none_str
 
-def search_stations(prefix, config):
-    if not prefix:
-        return []
+def station_id(config, key, default):
+    # A Typeahead stores its pick as JSON, {"display": ..., "value": ...}. A
+    # bare stop ID is what the defaults are, and what older configs may hold.
+    raw = config.get(key)
+    if not raw:
+        return default
+    if raw.startswith("{"):
+        raw = json.decode(raw).get("value", "")
+    return none_str_to_none_val(raw) or None
 
-    # Use the OneBusAway API to search for stops by location/query
+def oba_get(path, config):
+    # Returns the response's data block, or None when OneBusAway refuses.
     response = http.get(
-        "https://api.pugetsound.onebusaway.org/api/where/stops-for-location.json?key=" + get_api_token(config) + "&query=" + prefix,
+        OBA_URL + path + ".json?key=" + get_api_token(config) + "&includePolylines=false",
         ttl_seconds = CACHE_ROUTE_SECONDS,
     )
-
     if response.status_code != 200 or not response.body():
-        print("Could not access OBA for stop search. HTTP Status: " + str(response.status_code))
+        print("Could not access OBA for " + path + ". HTTP Status: " + str(response.status_code))
+        return None
+    return json.decode(response.body()).get("data")
+
+def link_platforms(config):
+    # Every Link platform as {stop ID: struct(name, code, towards)}, where
+    # towards lists the termini its trains run to. OneBusAway cannot search
+    # stops by name, so the picker filters this list instead.
+    routes = oba_get("routes-for-agency/" + SOUND_TRANSIT_AGENCY, config)
+    if routes == None:
+        return {}
+
+    platforms = {}
+    for route in routes.get("list", []):
+        if route.get("type") != LIGHT_RAIL_TYPE:
+            continue
+        data = oba_get("stops-for-route/" + route["id"], config)
+        if data == None:
+            continue
+        stops = {stop["id"]: stop for stop in data["references"]["stops"]}
+        for grouping in data["entry"].get("stopGroupings", []):
+            for group in grouping.get("stopGroups", []):
+                terminus = group["name"]["name"]
+                for stop_id in group["stopIds"]:
+                    stop = stops.get(stop_id)
+                    if stop == None:
+                        continue
+                    if stop_id not in platforms:
+                        platforms[stop_id] = struct(name = stop["name"], code = stop.get("code", ""), towards = [])
+                    towards = platforms[stop_id].towards
+                    if terminus != stop["name"] and terminus not in towards:
+                        towards.append(terminus)
+    return platforms
+
+def search_stations(pattern, config):
+    pattern = pattern.strip().lower()
+    if not pattern:
         return []
 
-    data = json.decode(response.body())["data"]
-    stops = data.get("list", [])  # OBA uses 'list' for stops-for-location results
+    # Both platforms of a station share its name, so the label says where the
+    # trains go. A terminus has two platforms serving the same direction; those
+    # are told apart by platform code.
+    labels = {}
+    for stop_id, platform in link_platforms(config).items():
+        if pattern not in platform.name.lower():
+            continue
+        label = platform.name
+        if len(platform.towards) > 0:
+            label += " to " + " / ".join(sorted(platform.towards))
+        labels.setdefault(label, []).append((platform.code, stop_id))
 
-    # Filter for light rail stops only (routeType == 0)
-    light_rail_stops = [
-        stop
-        for stop in stops
-        if any([route.get("type") == 0 for route in stop.get("routes", [])])
-    ]
-
-    return [
-        schema.Option(display = stop["name"], value = stop["id"])
-        for stop in light_rail_stops
-    ]
+    options = []
+    for label in sorted(labels.keys()):
+        matches = sorted(labels[label])
+        for code, stop_id in matches:
+            display = label if len(matches) == 1 else "%s (%s)" % (label, code)
+            options.append(schema.Option(display = display, value = stop_id))
+    return options
 
 now = time.now().unix
 
@@ -67,7 +118,7 @@ def get_api_token(config):
     return config.get("oba_api_key") or "OBAKEY"
 
 def get_stop_data(stop_id, config):
-    rep = http.get("https://api.pugetsound.onebusaway.org/api/where/schedule-for-stop/" + stop_id + ".json?key=" + get_api_token(config), ttl_seconds = CACHE_TIMETABLE_SECONDS)
+    rep = http.get(OBA_URL + "schedule-for-stop/" + stop_id + ".json?key=" + get_api_token(config), ttl_seconds = CACHE_TIMETABLE_SECONDS)
     if rep.status_code != 200:
         fail("Could not access OBA")
     rep = rep.body()
@@ -179,8 +230,8 @@ def show_stops(stop_id1, stop_id2, scroll_names, widgetMode, config):
 
 def main(config):
     scroll_names = config.bool("scroll_names", SHOULD_SCROLL_DEFAULT)
-    station1 = none_str_to_none_val(config.get("station1", STATION1_DEFAULT))
-    station2 = none_str_to_none_val(config.get("station2", STATION2_DEFAULT))
+    station1 = station_id(config, "station1", STATION1_DEFAULT)
+    station2 = station_id(config, "station2", STATION2_DEFAULT)
     widgetMode = config.bool("$widget")
 
     return render.Root(
