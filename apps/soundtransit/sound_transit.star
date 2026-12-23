@@ -32,10 +32,10 @@ TEXT_WIDTH = 49
 HEADSIGN_FONT = "CG-pixel-4x5-mono"
 TIMES_FONT = "tom-thumb"  # CG-pixel-3x5-mono is as small, but its 8 is hard to read
 TIMES_COLOR = "#B84"
-MAX_TIMES = 6  # upcoming arrivals listed per direction
+MAX_TIMES = 4  # upcoming arrivals per direction; fewer are shown if they do not fit
 
-# Text too long for that space waits, scrolls until its end is in view, waits
-# again and starts over.
+# A headsign too long for that space waits, scrolls until its end is in view,
+# waits again and starts over. The times never scroll.
 SCROLL_FRAME_MS = 50
 SCROLL_HOLD_FRAMES = 30  # 1.5s at each end
 
@@ -243,21 +243,16 @@ def show_stops(stop_id1, stop_id2, scroll, config):
     for stop_data in [stop1_data, stop2_data]:
         texts = []
         for stop in stop_data:
-            if scroll:
-                headsign = stop.headsign
-                times = ",".join(stop.times)
-            else:
-                headsign = stop.headsign[:STATIC_HEADSIGN_CHARS]
-                times = fit_times(stop.times, TEXT_WIDTH)
+            headsign = stop.headsign if scroll else stop.headsign[:STATIC_HEADSIGN_CHARS]
             pair = (
                 render.Text(headsign, font = HEADSIGN_FONT),
-                render.Text(times, font = TIMES_FONT, color = TIMES_COLOR),
+                render.Text(fit_times(stop.times, TEXT_WIDTH), font = TIMES_FONT, color = TIMES_COLOR),
             )
-            widest = max(widest, drawn_width(pair[0]), drawn_width(pair[1]))
+            widest = max(widest, drawn_width(pair[0]))
             texts.append(pair)
         stations.append(texts)
 
-    # One cycle for every row, long enough for the longest text to finish.
+    # One cycle for every row, long enough for the longest headsign to finish.
     cycle = 2 * SCROLL_HOLD_FRAMES + max(widest - TEXT_WIDTH, 0)
     route_count = max(len(stop1_data), len(stop2_data))
 
@@ -267,7 +262,7 @@ def show_stops(stop_id1, stop_id2, scroll, config):
         for stop, pair in zip(stop_data, texts):
             headsign, times = pair
             if scroll:
-                headsign, times = scroller(headsign, cycle), scroller(times, cycle)
+                headsign = scroller(headsign, cycle)
             stop_row.append(render.Row(
                 children = [
                     render.Padding(
